@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>Steimke</title>
+    <style>
+      :root { font: 16px/1.45 "Avenir Next", "Segoe UI", system-ui, sans-serif; color: #f6f3ea; background: #10140d; color-scheme: dark; }
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; }
+      form { width: min(22rem, 100vw - 3rem); display: grid; gap: 0.8rem; }
+      h1 { margin: 0; font-size: 3rem; line-height: 1.1; }
+      #password { font: inherit; padding: 0.6em 0.8em; border: 1px solid #8a8f80; border-radius: 8px; background: #1b2116; color: inherit; }
+      button { font: inherit; font-weight: 700; padding: 0.6em 1em; border: 0; border-radius: 8px; background: #ffb800; color: #1a1500; cursor: pointer; }
+      button:disabled { opacity: 0.6; cursor: default; }
+      :focus-visible { outline: 3px solid #f6f3ea; outline-offset: 2px; }
+      #status { margin: 0; min-height: 1.45em; }
+    </style>
+  </head>
+  <body>
+    <form id="gate">
+      <h1>Steimke</h1>
+      <label for="password">Passwort</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" aria-describedby="status" spellcheck="false" autocapitalize="off" required autofocus />
+      <label><input id="show" type="checkbox" /> Passwort zeigen</label>
+      <label><input id="keep" type="checkbox" /> Auf diesem Gerät merken</label>
+      <button id="open">Spielen</button>
+      <p id="status" role="status"></p>
+    </form>
+    <script type="module">
+      const SALT = Uint8Array.from(atob('rLT3LP1d+atfiw2VaRxgow=='), (c) => c.charCodeAt(0));
+      const ROUNDS = Number('1000000');
+      const $ = (id) => document.getElementById(id);
+      const say = (text) => ($('status').textContent = text);
+
+      // The key itself is kept, not the password, and the browser never hands out its bytes.
+      const store = async (mode, action) => {
+        const db = await new Promise((resolve, reject) => {
+          const open = indexedDB.open('steimke-gate', 1);
+          open.onupgradeneeded = () => open.result.createObjectStore('keys');
+          open.onsuccess = () => resolve(open.result);
+          open.onerror = () => reject(open.error);
+        });
+        return new Promise((resolve, reject) => {
+          const request = action(db.transaction('keys', mode).objectStore('keys'));
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        }).finally(() => db.close());
+      };
+
+      const deriveKey = async (password) => {
+        const raw = await crypto.subtle.importKey('raw', new TextEncoder().encode(password.normalize('NFC')), 'PBKDF2', false, ['deriveKey']);
+        return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: SALT, iterations: ROUNDS }, raw, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+      };
+
+      let loading;
+      const download = () =>
+        (loading ??= fetch('spiel.bin', { cache: 'no-cache' })
+          .then((r) => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r.arrayBuffer();
+          })
+          .catch((e) => {
+            loading = undefined;
+            throw e;
+          }));
+
+      const unpack = async (key, sealed) => {
+        const zipped = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.slice(0, 12) }, key, new Uint8Array(sealed, 12));
+        const pack = await new Response(new Blob([zipped]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+        let at = 4 + new DataView(pack).getUint32(0, true);
+        const files = {};
+        for (const { path, type, size } of JSON.parse(new TextDecoder().decode(new Uint8Array(pack, 4, at - 4)))) {
+          files[path] = new Blob([new Uint8Array(pack, at, size)], { type });
+          at += size;
+        }
+        return files;
+      };
+
+      const start = async (files) => {
+        const page = new DOMParser().parseFromString(await files['index.html'].text(), 'text/html');
+        const local = (url) => url.replace(/^\.\//, '');
+        const script = local(page.querySelector('script[src]').getAttribute('src'));
+        const css = await files[local(page.querySelector('link[rel=stylesheet]').getAttribute('href'))].text();
+        page.querySelectorAll('script, link[rel=stylesheet]').forEach((e) => e.remove());
+        globalThis.files = Object.fromEntries(Object.entries(files).map(([path, blob]) => [path, URL.createObjectURL(blob)]));
+        const style = document.createElement('style');
+        style.textContent = css;
+        document.head.replaceChildren(...page.head.children, style);
+        document.body.replaceChildren(...page.body.childNodes);
+        await import(globalThis.files[script]);
+      };
+
+      const open = async (key) => {
+        say('Spiel wird geladen …');
+        const sealed = await download();
+        try {
+          return await unpack(key, sealed);
+        } catch (e) {
+          if (e.name === 'OperationError') return null;
+          throw e;
+        }
+      };
+
+      const attempt = async (work) => {
+        $('open').disabled = true;
+        try {
+          await work();
+        } catch (e) {
+          console.error(e);
+          say('Das Spiel ließ sich nicht laden. Versuch es noch einmal.');
+        }
+        if ($('open')) $('open').disabled = false;
+      };
+
+      $('show').addEventListener('change', () => ($('password').type = $('show').checked ? 'text' : 'password'));
+
+      $('gate').addEventListener('submit', (event) => {
+        event.preventDefault();
+        attempt(async () => {
+          say('Passwort wird geprüft …');
+          const key = await deriveKey($('password').value);
+          const files = await open(key);
+          if (!files) {
+            say('Das Passwort stimmt nicht.');
+            $('password').select();
+            return;
+          }
+          if ($('keep').checked) await store('readwrite', (s) => s.put(key, 'key')).catch(console.warn);
+          await start(files);
+        });
+      });
+
+      const kept = await store('readonly', (s) => s.get('key')).catch(() => undefined);
+      if (kept) {
+        attempt(async () => {
+          const files = await open(kept);
+          if (files) return start(files);
+          await store('readwrite', (s) => s.delete('key'));
+          say('Das Passwort hat sich geändert. Bitte gib das neue ein.');
+        });
+      } else {
+        download().catch(() => {});
+      }
+    </script>
+  </body>
+</html>
